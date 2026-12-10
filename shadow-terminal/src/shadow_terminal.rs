@@ -109,6 +109,18 @@ const APPLICATION_MODE_END: &str = "\x1b[?1l";
 /// The time to wait for more output from the PTY. In microseconds (1000s of a millisecond).
 const TIME_TO_WAIT_FOR_MORE_PTY_OUTPUT: u64 = 1000;
 
+/// The start of a synchronized output block (DEC private mode 2026). Applications like `tmux` wrap
+/// a whole redraw in a block, so that the terminal only shows the finished frame.
+const SYNC_OUTPUT_START: &str = "\x1b[?2026h";
+
+/// The end of a synchronized output block (DEC private mode 2026).
+const SYNC_OUTPUT_END: &str = "\x1b[?2026l";
+
+/// The longest time to hold back output for an open synchronized output block. In milliseconds.
+/// After this, the output is flushed anyway, so that an application that never sends the end
+/// marker cannot freeze the screen.
+const SYNC_OUTPUT_TIMEOUT: u64 = 150;
+
 // TODO: Would it be useful to keep the PTY's task handle on here, and `await` it in the main loop,
 // so that the PTY module always has time to do its shutdown?
 //
@@ -129,6 +141,9 @@ pub struct ShadowTerminal {
     pub accumulated_pty_output: bytes::BytesMut,
     /// The timestamp for when to broadcast accumulated PTY output.
     pub wait_for_output_until: Option<tokio::time::Instant>,
+    /// When the currently open synchronized output block (mode 2026) was first seen. Used to
+    /// enforce [`SYNC_OUTPUT_TIMEOUT`].
+    pub sync_output_held_since: Option<tokio::time::Instant>,
     /// The current position of the scollback buffer.
     pub scroll_position: usize,
     /// Metadata about the most recent sent output.
@@ -172,6 +187,7 @@ impl ShadowTerminal {
             },
             accumulated_pty_output: bytes::BytesMut::new(),
             wait_for_output_until: None,
+            sync_output_held_since: None,
             scroll_position: 0,
             last_sent: LastSent {
                 pty_sequence: 0,
@@ -297,9 +313,51 @@ impl ShadowTerminal {
 
         bytes::BufMut::put(&mut self.accumulated_pty_output, valid_bytes);
 
-        let next_output_broadcast = tokio::time::Instant::now()
-            + tokio::time::Duration::from_micros(TIME_TO_WAIT_FOR_MORE_PTY_OUTPUT);
+        let next_output_broadcast = Self::next_flush_time(
+            &self.accumulated_pty_output,
+            &mut self.sync_output_held_since,
+            tokio::time::Instant::now(),
+        );
         self.wait_for_output_until = Some(next_output_broadcast);
+    }
+
+    /// Decide when the accumulated PTY output should be flushed to the Wezterm terminal.
+    ///
+    /// Normally that is a short wait for more output. But whilst the accumulated output has a
+    /// synchronized output block (mode 2026) that is still open, the flush is held back until
+    /// [`SYNC_OUTPUT_TIMEOUT`] after the block was first seen. `held_since` tracks that start time.
+    fn next_flush_time(
+        accumulated: &[u8],
+        held_since: &mut Option<tokio::time::Instant>,
+        now: tokio::time::Instant,
+    ) -> tokio::time::Instant {
+        if Self::is_sync_output_open(accumulated) {
+            let started = *held_since.get_or_insert(now);
+            return started + tokio::time::Duration::from_millis(SYNC_OUTPUT_TIMEOUT);
+        }
+
+        *held_since = None;
+        now + tokio::time::Duration::from_micros(TIME_TO_WAIT_FOR_MORE_PTY_OUTPUT)
+    }
+
+    /// Whether the bytes end inside a synchronized output block: the last start marker comes
+    /// after the last end marker. The markers are searched in the whole accumulated buffer, so a
+    /// marker split over 2 PTY reads is still found.
+    fn is_sync_output_open(bytes: &[u8]) -> bool {
+        let last_start = Self::rfind_subsequence(bytes, SYNC_OUTPUT_START.as_bytes());
+        let last_end = Self::rfind_subsequence(bytes, SYNC_OUTPUT_END.as_bytes());
+        match (last_start, last_end) {
+            (Some(start), Some(end)) => start > end,
+            (Some(_), None) => true,
+            (None, _) => false,
+        }
+    }
+
+    /// Find the last occurrence of bytes in bytes.
+    fn rfind_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        haystack
+            .windows(needle.len())
+            .rposition(|window| window == needle)
     }
 
     /// Find bytes in bytes.
@@ -340,6 +398,7 @@ impl ShadowTerminal {
         }
         self.accumulated_pty_output.clear();
         self.wait_for_output_until = None;
+        self.sync_output_held_since = None;
         Ok(())
     }
 
@@ -525,3 +584,6 @@ impl Drop for ShadowTerminal {
         });
     }
 }
+
+#[cfg(test)]
+mod test;
