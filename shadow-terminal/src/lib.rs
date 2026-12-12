@@ -29,6 +29,7 @@ pub mod output {
 pub mod pty;
 pub mod shadow_terminal;
 pub mod steppable_terminal;
+mod synched_output;
 
 /// Tests.
 pub mod tests {
